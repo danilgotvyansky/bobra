@@ -486,18 +486,32 @@ export function generateWranglerConfig<
         }))
       };
 
-      const doClassNames = workerConfig.durable_objects.map(d => d.class_name).filter(Boolean);
-      if (doClassNames.length > 0) {
-        if (!wranglerConfig.migrations) {
-          wranglerConfig.migrations = [];
+      const classes = new Map<string, { storage: 'kv' | 'sqlite'; tag: string }>();
+      for (const binding of workerConfig.durable_objects) {
+        // Classes owned by another Worker are bound here, not migrated here.
+        if (binding.script_name) continue;
+        const storage = binding.storage ?? 'kv';
+        const tag = binding.migration_tag ?? 'durable-objects-v1';
+        if (storage !== 'kv' && storage !== 'sqlite') {
+          throw new Error(`Invalid Durable Object storage for ${binding.class_name}: expected kv or sqlite`);
         }
-        const hasDoMigration = wranglerConfig.migrations.some(m => (m.new_classes?.length ?? 0) > 0);
-        if (!hasDoMigration) {
-          wranglerConfig.migrations.push({
-            tag: 'durable-objects-v1',
-            new_classes: doClassNames
-          });
+        if (typeof tag !== 'string' || !tag.trim()) {
+          throw new Error(`Invalid Durable Object migration_tag for ${binding.class_name}`);
         }
+        const existing = classes.get(binding.class_name);
+        if (existing && (existing.storage !== storage || existing.tag !== tag)) {
+          throw new Error(`Conflicting Durable Object configuration for ${binding.class_name}`);
+        }
+        if (existing) continue;
+        classes.set(binding.class_name, { storage, tag });
+        wranglerConfig.migrations ??= [];
+        let migration = wranglerConfig.migrations.find((item) => item.tag === tag);
+        if (!migration) {
+          migration = { tag };
+          wranglerConfig.migrations.push(migration);
+        }
+        const key = storage === 'sqlite' ? 'new_sqlite_classes' : 'new_classes';
+        (migration[key] ??= []).push(binding.class_name);
       }
     }
 
@@ -510,7 +524,8 @@ export function generateWranglerConfig<
       wranglerConfig.migrations ??= [];
       const migration = wranglerConfig.migrations.find((item) => item.tag === 'bobra-metrics-v1') || { tag: 'bobra-metrics-v1', new_sqlite_classes: [] };
       if (!wranglerConfig.migrations.includes(migration)) wranglerConfig.migrations.push(migration);
-      if (!migration.new_sqlite_classes!.includes(className)) migration.new_sqlite_classes!.push(className);
+      const sqliteClasses = migration.new_sqlite_classes ??= [];
+      if (!sqliteClasses.includes(className)) sqliteClasses.push(className);
     }
 
     const queueBindings = getWorkerQueueBindings(config, workerName);

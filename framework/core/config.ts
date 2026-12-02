@@ -62,6 +62,10 @@ export interface WorkerDurableObjectBinding {
   binding: string;
   class_name: string;
   script_name?: string;
+  /** Storage for locally exported classes; omitted preserves legacy KV storage. */
+  storage?: 'kv' | 'sqlite';
+  /** Creation migration tag; keep unchanged after deployment. */
+  migration_tag?: string;
 }
 
 export interface RequiredSecretsConfig {
