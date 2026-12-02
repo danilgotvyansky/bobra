@@ -86,6 +86,24 @@ Targeted placement accepts one of `region`, `host`, or `hostname`.
 
 The `workers` map defines individual Cloudflare Workers and their handlers, databases, and dependencies.
 
+Durable Object bindings can select their storage backend without a Wrangler extension:
+
+```yaml
+workers:
+  limiter-worker:
+    name: limiter-worker
+    handlers: [limiter]
+    durable_objects:
+      - binding: CAPACITY_LIMITER
+        class_name: CapacityLimiter
+        storage: sqlite
+        migration_tag: capacity-v1
+```
+
+`storage: sqlite` generates `new_sqlite_classes`; `storage: kv` or an omitted value preserves legacy `new_classes`. The optional `migration_tag` defaults to `durable-objects-v1`. Bindings sharing a tag are grouped into one migration; aliases of the same class are declared once. Bindings with `script_name` reference another Worker's class and do not create a local migration. These fields are generation settings, not Wrangler binding properties.
+
+Keep deployed classes' storage and migration tags unchanged. When adding another class to an already deployed Worker, give it a new tag and retain the existing declarations; this option does not convert existing KV-backed namespaces to SQLite.
+
 ```yaml
 workers:
   users-worker:

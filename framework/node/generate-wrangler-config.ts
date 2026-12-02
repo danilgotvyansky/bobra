@@ -22,6 +22,9 @@ import {
   getWorkerDbEngine,
   flattenHyperdriveConfigs,
   getWorkerMetricsConfig,
+  CONFIG_CONTENT_CHUNK_SIZE,
+  CONFIG_CONTENT_MAX_PARTS,
+  CONFIG_CONTENT_MAX_OUTPUT,
 } from '../core/config.js';
 import { JSONValue } from 'hono/utils/types';
 import { gzipSync } from 'zlib';
@@ -216,6 +219,32 @@ function getRequiredSecrets(
   ]));
 }
 
+function createConfigContentVars(config: AppConfig, workerType: string, workerName: string): Record<string, string> {
+  const yaml = dump(config);
+  if (Buffer.byteLength(yaml) > CONFIG_CONTENT_MAX_OUTPUT) {
+    throw new Error('CONFIG_CONTENT decompressed output exceeds limit');
+  }
+  const content = gzipSync(yaml).toString('base64');
+  if (content.length <= CONFIG_CONTENT_CHUNK_SIZE) return { CONFIG_CONTENT: content };
+  const count = Math.ceil(content.length / CONFIG_CONTENT_CHUNK_SIZE);
+  if (count > CONFIG_CONTENT_MAX_PARTS) {
+    throw new Error(`CONFIG_CONTENT exceeds ${CONFIG_CONTENT_MAX_PARTS} chunks`);
+  }
+  const scopedVars = workerType === 'router' ? config.router?.vars : config.workers?.[workerName]?.vars;
+  for (const vars of [config.vars, scopedVars]) {
+    for (const key of Object.keys(vars ?? {})) {
+      if (/^CONFIG_CONTENT(?:_PARTS|_\d+)?$/.test(key)) {
+        throw new Error(`Reserved multipart CONFIG_CONTENT variable: ${key}`);
+      }
+    }
+  }
+  const vars: Record<string, string> = { CONFIG_CONTENT_PARTS: String(count) };
+  for (let index = 1; index <= count; index++) {
+    vars[index === 1 ? 'CONFIG_CONTENT' : `CONFIG_CONTENT_${index}`] = content.slice((index - 1) * CONFIG_CONTENT_CHUNK_SIZE, index * CONFIG_CONTENT_CHUNK_SIZE);
+  }
+  return vars;
+}
+
 export function generateWranglerConfig<
   TConfig extends AppConfig = AppConfig,
   TWranglerConfig extends WranglerConfig = WranglerConfig,
@@ -225,9 +254,7 @@ export function generateWranglerConfig<
   workerName: string,
   extension?: WranglerConfigGeneratorExtension<TConfig, TWranglerConfig>
 ): TWranglerConfig {
-  const configYaml = dump(config);
-  const compressed = gzipSync(configYaml);
-  const configContent = compressed.toString('base64');
+  const configContentVars = createConfigContentVars(config, workerType, workerName);
 
   let wranglerConfig: WranglerConfig;
 
@@ -239,7 +266,7 @@ export function generateWranglerConfig<
       compatibility_date: "2025-02-14",
       compatibility_flags: ["nodejs_compat"],
       vars: {
-        CONFIG_CONTENT: configContent,
+        ...configContentVars,
         WORKER_NAME: routerConfig?.name || "example-app-router-worker",
         DB_ENGINE: config.db_engine,
         PGEDGE_ENABLED: config.pgEdge?.enabled ?? false,
@@ -364,7 +391,7 @@ export function generateWranglerConfig<
       compatibility_date: "2025-02-14",
       compatibility_flags: ["nodejs_compat"],
       vars: {
-        CONFIG_CONTENT: configContent,
+        ...configContentVars,
         WORKER_NAME: workerName,
         DB_ENGINE: getWorkerDbEngine(config, workerName),
         PGEDGE_ENABLED: config.pgEdge?.enabled ?? false,
@@ -486,18 +513,32 @@ export function generateWranglerConfig<
         }))
       };
 
-      const doClassNames = workerConfig.durable_objects.map(d => d.class_name).filter(Boolean);
-      if (doClassNames.length > 0) {
-        if (!wranglerConfig.migrations) {
-          wranglerConfig.migrations = [];
+      const classes = new Map<string, { storage: 'kv' | 'sqlite'; tag: string }>();
+      for (const binding of workerConfig.durable_objects) {
+        // Classes owned by another Worker are bound here, not migrated here.
+        if (binding.script_name) continue;
+        const storage = binding.storage ?? 'kv';
+        const tag = binding.migration_tag ?? 'durable-objects-v1';
+        if (storage !== 'kv' && storage !== 'sqlite') {
+          throw new Error(`Invalid Durable Object storage for ${binding.class_name}: expected kv or sqlite`);
         }
-        const hasDoMigration = wranglerConfig.migrations.some(m => (m.new_classes?.length ?? 0) > 0);
-        if (!hasDoMigration) {
-          wranglerConfig.migrations.push({
-            tag: 'durable-objects-v1',
-            new_classes: doClassNames
-          });
+        if (typeof tag !== 'string' || !tag.trim()) {
+          throw new Error(`Invalid Durable Object migration_tag for ${binding.class_name}`);
         }
+        const existing = classes.get(binding.class_name);
+        if (existing && (existing.storage !== storage || existing.tag !== tag)) {
+          throw new Error(`Conflicting Durable Object configuration for ${binding.class_name}`);
+        }
+        if (existing) continue;
+        classes.set(binding.class_name, { storage, tag });
+        wranglerConfig.migrations ??= [];
+        let migration = wranglerConfig.migrations.find((item) => item.tag === tag);
+        if (!migration) {
+          migration = { tag };
+          wranglerConfig.migrations.push(migration);
+        }
+        const key = storage === 'sqlite' ? 'new_sqlite_classes' : 'new_classes';
+        (migration[key] ??= []).push(binding.class_name);
       }
     }
 
@@ -510,7 +551,8 @@ export function generateWranglerConfig<
       wranglerConfig.migrations ??= [];
       const migration = wranglerConfig.migrations.find((item) => item.tag === 'bobra-metrics-v1') || { tag: 'bobra-metrics-v1', new_sqlite_classes: [] };
       if (!wranglerConfig.migrations.includes(migration)) wranglerConfig.migrations.push(migration);
-      if (!migration.new_sqlite_classes!.includes(className)) migration.new_sqlite_classes!.push(className);
+      const sqliteClasses = migration.new_sqlite_classes ??= [];
+      if (!sqliteClasses.includes(className)) sqliteClasses.push(className);
     }
 
     const queueBindings = getWorkerQueueBindings(config, workerName);

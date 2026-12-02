@@ -1,5 +1,5 @@
 catalog:
-  "@danylohotvianskyi/bobra-framework": "^0.7.1"
+  "@danylohotvianskyi/bobra-framework": "^0.8.0"
   "hono": "4.12.24"
   "@cloudflare/workers-types": "4.20260608.1"
   "@cloudflare/vitest-pool-workers": "0.16.13"
@@ -32,3 +32,12 @@ ignoredBuiltDependencies:
   - esbuild
   - sharp
   - workerd
+
+allowBuilds:
+  esbuild: true
+  sharp: true
+  vue-demi: true
+  workerd: true
+
+minimumReleaseAgeExclude:
+  - "@danylohotvianskyi/bobra-framework@0.8.0"
