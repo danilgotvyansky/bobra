@@ -32,3 +32,12 @@ ignoredBuiltDependencies:
   - esbuild
   - sharp
   - workerd
+
+minimumReleaseAgeExclude:
+  - "@danylohotvianskyi/bobra-framework@0.7.1"
+
+allowBuilds:
+  esbuild: true
+  sharp: true
+  vue-demi: true
+  workerd: true
