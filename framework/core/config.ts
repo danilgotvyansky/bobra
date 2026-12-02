@@ -397,9 +397,48 @@ export function getWorkerMetricsConfig(config: AppConfig, workerName: string): M
 // Cache for parsed configuration to avoid repeated decompression/parsing
 let configCache: { content: string; config: AppConfig } | null = null;
 
+// Bound multipart input and gzip expansion independently of supplied metadata.
+export const CONFIG_CONTENT_CHUNK_SIZE = 5000;
+export const CONFIG_CONTENT_MAX_PARTS = 64;
+export const CONFIG_CONTENT_MAX_OUTPUT = 8 * 1024 * 1024;
+
+function assembleConfigContent(env?: { [key: string]: unknown }): string | undefined {
+  const count = env?.CONFIG_CONTENT_PARTS;
+  if (count === undefined) {
+    if (env && Object.keys(env).some(key => /^CONFIG_CONTENT_\d+$/.test(key))) {
+      throw new Error('CONFIG_CONTENT_PARTS is required for multipart CONFIG_CONTENT');
+    }
+    return env?.CONFIG_CONTENT as string | undefined;
+  }
+  if (typeof count !== 'string' || !/^[1-9]\d?$/.test(count) || Number(count) < 2 || Number(count) > CONFIG_CONTENT_MAX_PARTS) {
+    throw new Error(`Invalid CONFIG_CONTENT_PARTS: expected a decimal string from 2 to ${CONFIG_CONTENT_MAX_PARTS}`);
+  }
+  const parts: string[] = [];
+  for (let index = 1; index <= Number(count); index++) {
+    const key = index === 1 ? 'CONFIG_CONTENT' : `CONFIG_CONTENT_${index}`;
+    const part = env?.[key];
+    // Base64 is ASCII, so character length also bounds bytes before allocation.
+    if (typeof part !== 'string' || !part.length || part.length > CONFIG_CONTENT_CHUNK_SIZE || !/^[A-Za-z0-9+/]+={0,2}$/.test(part) ||
+      (index < Number(count) && (part.length !== CONFIG_CONTENT_CHUNK_SIZE || part.includes('=')))) {
+      throw new Error(`Invalid or missing CONFIG_CONTENT chunk: ${key}`);
+    }
+    parts.push(part);
+  }
+  for (const key of Object.keys(env!)) {
+    if (/^CONFIG_CONTENT_\d+$/.test(key) && (!/^CONFIG_CONTENT_[1-9]\d*$/.test(key) || Number(key.slice(15)) < 2 || Number(key.slice(15)) > Number(count))) {
+      throw new Error(`Unexpected CONFIG_CONTENT chunk: ${key}`);
+    }
+  }
+  const content = parts.join('');
+  if (!content.startsWith('H4sI') || content.length % 4 !== 0) {
+    throw new Error('Invalid multipart CONFIG_CONTENT: expected Base64-gzipped data');
+  }
+  return content;
+}
+
 // Load configuration from environment or use default
 export async function loadConfig(env?: { CONFIG_CONTENT?: string; [key: string]: unknown }): Promise<AppConfig> {
-  const configContent = env?.CONFIG_CONTENT;
+  const configContent = assembleConfigContent(env);
 
   if (configContent) {
     // Return cached config if content matches
@@ -420,7 +459,24 @@ export async function loadConfig(env?: { CONFIG_CONTENT?: string; [key: string]:
         }
 
         const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-        const decompressed = await new Response(stream).text();
+        const reader = stream.getReader();
+        const chunks: Uint8Array<ArrayBuffer>[] = [];
+        let size = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > CONFIG_CONTENT_MAX_OUTPUT) {
+              await reader.cancel();
+              throw new Error('CONFIG_CONTENT decompressed output exceeds limit');
+            }
+            chunks.push(new Uint8Array(value));
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        const decompressed = await new Blob(chunks).text();
         config = parseConfig(decompressed, env);
       } else {
         // Fallback: assume plain text

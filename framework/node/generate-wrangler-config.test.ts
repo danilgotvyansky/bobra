@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { parseConfig, type AppConfig, type WorkerDurableObjectBinding } from '../core/config';
 import { generateWranglerConfig } from './generate-wrangler-config';
+import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import { dump } from 'js-yaml';
+import { loadConfig, CONFIG_CONTENT_MAX_OUTPUT } from '../core/config';
 
 function baseConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
@@ -38,6 +42,88 @@ function baseConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     ...overrides,
   };
 }
+
+describe('CONFIG_CONTENT transport', () => {
+  const payload = Array.from({ length: 1800 }, (_, index) => createHash('sha256').update(String(index)).digest('hex')).join('');
+
+  it.each(['worker', 'router'])('roundtrips large %s configs in ordered bounded chunks', async (type) => {
+    const config = baseConfig({ server: { name: 'large', version: '1', description: payload } });
+    const { vars } = generateWranglerConfig(config, type, 'api-worker');
+    const count = Number(vars.CONFIG_CONTENT_PARTS);
+    expect(count).toBeGreaterThan(10);
+    expect(vars.CONFIG_CONTENT).toBeTruthy();
+    for (let index = 1; index <= count; index++) {
+      expect(Buffer.byteLength(String(vars[index === 1 ? 'CONFIG_CONTENT' : `CONFIG_CONTENT_${index}`]))).toBeLessThanOrEqual(5000);
+    }
+    expect((await loadConfig(vars)).server.description).toBe(payload);
+    const reordered = Object.fromEntries(Object.entries(vars).reverse());
+    expect((await loadConfig(reordered)).server.description).toBe(payload);
+  });
+
+  it('keys the cache on all chunks and validates before cache lookup', async () => {
+    // Level zero keeps the prefix identical; only the tail and gzip checksum change.
+    const stable = (tail: string) => gzipSync(`server: { name: test, version: '1', description: test }\n#${payload}\nvars: { tail: ${tail} }\n`, { level: 0 }).toString('base64');
+    const bindings = (content: string): Record<string, string> => {
+      const count = Math.ceil(content.length / 5000);
+      return Object.fromEntries([['CONFIG_CONTENT_PARTS', String(count)], ...Array.from({ length: count }, (_, index) => [index ? `CONFIG_CONTENT_${index + 1}` : 'CONFIG_CONTENT', content.slice(index * 5000, (index + 1) * 5000)])]);
+    };
+    const a = bindings(stable('one'));
+    const b = bindings(stable('two'));
+    expect(a.CONFIG_CONTENT).toBe(b.CONFIG_CONTENT);
+    expect((await loadConfig(a)).vars?.tail).toBe('one');
+    expect((await loadConfig(b)).vars?.tail).toBe('two');
+    delete b.CONFIG_CONTENT_2;
+    await expect(loadConfig(b)).rejects.toThrow('CONFIG_CONTENT_2');
+  });
+
+  it('preserves single-binding gzip, plaintext, and default behavior', async () => {
+    const config = baseConfig();
+    const { vars } = generateWranglerConfig(config, 'worker', 'api-worker');
+    expect(vars.CONFIG_CONTENT).toBe(gzipSync(dump(config)).toString('base64'));
+    expect(vars.CONFIG_CONTENT_PARTS).toBeUndefined();
+    expect((await loadConfig(vars)).server.name).toBe('test-app');
+    expect((await loadConfig({ CONFIG_CONTENT: dump(config) })).server.name).toBe('test-app');
+    expect(await loadConfig()).toBeDefined();
+  });
+
+  it.each([null, '', '1', '0', '-2', '2.0', '02', '65', '999999999999999', 2])('rejects malformed count %s', async count => {
+    await expect(loadConfig({ CONFIG_CONTENT: 'H4sI', CONFIG_CONTENT_PARTS: count })).rejects.toThrow('CONFIG_CONTENT_PARTS');
+  });
+
+  it('rejects missing metadata, extra, invalid, oversized and truncated chunks', async () => {
+    const { vars } = generateWranglerConfig(baseConfig({ server: { name: 'test', version: '1', description: payload } }), 'worker', 'api-worker');
+    const missing = { ...vars };
+    delete missing.CONFIG_CONTENT_PARTS;
+    await expect(loadConfig(missing)).rejects.toThrow('CONFIG_CONTENT_PARTS');
+    await expect(loadConfig({ ...vars, CONFIG_CONTENT_64: 'AAAA' })).rejects.toThrow('Unexpected');
+    await expect(loadConfig({ ...vars, CONFIG_CONTENT_2: 42 })).rejects.toThrow('CONFIG_CONTENT_2');
+    await expect(loadConfig({ ...vars, CONFIG_CONTENT: undefined })).rejects.toThrow('CONFIG_CONTENT');
+    await expect(loadConfig({ ...vars, CONFIG_CONTENT_2: '' })).rejects.toThrow('CONFIG_CONTENT_2');
+    await expect(loadConfig({ ...vars, CONFIG_CONTENT_2: '!'.repeat(5000) })).rejects.toThrow('CONFIG_CONTENT_2');
+    await expect(loadConfig({ ...vars, CONFIG_CONTENT_2: 'A'.repeat(5001) })).rejects.toThrow('CONFIG_CONTENT_2');
+    await expect(loadConfig({ ...vars, CONFIG_CONTENT_2: vars.CONFIG_CONTENT_3, CONFIG_CONTENT_3: vars.CONFIG_CONTENT_2 })).rejects.toThrow();
+    const last = `CONFIG_CONTENT_${vars.CONFIG_CONTENT_PARTS}`;
+    await expect(loadConfig({ ...vars, [last]: String(vars[last]).slice(0, -4) })).rejects.toThrow();
+  });
+
+  it.each(['worker', 'router'])('rejects reserved global and scoped vars for multipart %s', type => {
+    for (const key of ['CONFIG_CONTENT', 'CONFIG_CONTENT_PARTS', 'CONFIG_CONTENT_2', 'CONFIG_CONTENT_64']) {
+      const config = baseConfig({ server: { name: 'test', version: '1', description: payload }, vars: { [key]: 'collision' } });
+      expect(() => generateWranglerConfig(config, type, 'api-worker')).toThrow('Reserved multipart');
+      config.vars = {};
+      if (type === 'router') config.router.vars = { [key]: 'collision' };
+      else config.workers['api-worker'].vars = { [key]: 'collision' };
+      expect(() => generateWranglerConfig(config, type, 'api-worker')).toThrow('Reserved multipart');
+    }
+  });
+
+  it('bounds generated chunk count and decompressed runtime output', async () => {
+    expect(() => generateWranglerConfig(baseConfig({ server: { name: 'test', version: '1', description: payload.repeat(8) } }), 'worker', 'api-worker')).toThrow('chunks');
+    const yaml = `padding: ${'a'.repeat(CONFIG_CONTENT_MAX_OUTPUT)}`;
+    await expect(loadConfig({ CONFIG_CONTENT: gzipSync(yaml).toString('base64') })).rejects.toThrow('Failed to decompress');
+    expect(() => generateWranglerConfig(baseConfig({ server: { name: 'test', version: '1', description: yaml } }), 'worker', 'api-worker')).toThrow('output exceeds limit');
+  });
+});
 
 describe('generateWranglerConfig Durable Objects', () => {
   function generate(bindings: WorkerDurableObjectBinding[]) {
